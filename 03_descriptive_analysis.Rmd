@@ -1,0 +1,494 @@
+---
+title: "03 – Descriptive Analysis"
+author: "Mats Heger"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    df_print: paged
+    self_contained: true
+knit: >
+  (function(inputFile, encoding) {
+    rmarkdown::render(
+      inputFile,
+      encoding = encoding,
+      output_dir = "outputs/reports"
+    )
+  })
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+source(here::here("scripts","00_setup.R"))
+```
+
+## Descriptive analysis 
+
+This script provides a descriptive overview of the cleaned Airbnb dataset for Munich. Its purpose is to summarize and visualize the main variables in order to understand their distributions and relationships before moving to regression and predictive modeling.
+
+```{r}
+data <- readRDS(here::here("data","clean","munich_clean.rds"))
+```
+
+### Initial Price analysis
+
+```{r}
+summary(data$price) 
+summary(data$ln_price)
+```
+### Overview of numerical variables 
+A descriptive statistics table was generated for the main numerical variables, reporting measures of central tendency, dispersion, and quartiles to provide a clear overview of their distributions.
+
+```{r}
+## Load required packages
+library(flextable)
+library(magrittr)
+
+
+num_vars <- c("price","ln_price","accommodates","bathrooms","n_amenities",
+              "minimum_nights","availability_90","number_of_reviews","review_scores_rating")
+tbl_num <- data.frame(
+  variable = num_vars,
+  mean= sapply(data[, ..num_vars], function(x) mean(x, na.rm=TRUE)),
+  sd  = sapply(data[, ..num_vars], function(x) sd(x, na.rm=TRUE)),
+  p25 = sapply(data[, ..num_vars], function(x) quantile(x, .25, na.rm=TRUE)),
+  p50 = sapply(data[, ..num_vars], function(x) quantile(x, .50, na.rm=TRUE)),
+  p75 = sapply(data[, ..num_vars], function(x) quantile(x, .75, na.rm=TRUE))
+)
+
+ft_num <- flextable(tbl_num) %>%
+  set_header_labels( # Prettify column names
+    variable = "Variable",
+    mean = "Mean",
+    sd = "Std. Dev.",
+    p25 = "25th Percentile",
+    p50 = "Median",
+    p75 = "75th Percentile"
+  ) %>%
+  colformat_double(j = c("mean", "sd", "p25", "p75"), digits = 2) %>% # Round  columns to 2 decimal places
+  colformat_double(j = "p50", digits = 2) %>% # Ensure the median is also rounded
+  autofit() %>%
+  theme_booktabs() %>%
+  set_caption("Descriptive statistics of numerical variables")
+
+# Display the formatted table
+ft_num
+dir.create(here::here("outputs","figures"), recursive = TRUE, showWarnings = FALSE)
+
+# save as PNG speichern
+flextable::save_as_image(
+  ft_num,
+  path   = here::here("outputs","figures","tbl_num_desc.png"),
+  expand = 5,   
+  zoom   = 2,   
+  webshot = "webshot2"
+)
+```
+
+
+
+
+### Price vs. ln(Price)
+
+2 Histrograms are created, one for Ln(Price) and one for price, so show the distribution differences
+
+```{r}
+
+# 1) Basic checks
+stopifnot(all(data$price > 0, na.rm = TRUE))  # log requires strictly positive prices
+
+# 2) Summary statistics
+cat("== Price (EUR) ==\n")
+print(summary(data$price))
+print(quantile(data$price, probs = c(0.5, 0.75, 0.90, 0.95, 0.99), na.rm = TRUE))
+
+cat("\n== ln(Price) ==\n")
+print(summary(data$ln_price))
+print(quantile(data$ln_price, probs = c(0.5, 0.75, 0.90, 0.95, 0.99), na.rm = TRUE))
+
+# 3) Side-by-side histograms
+op <- par(mfrow = c(1,2), mar = c(4,4,3,1))
+
+hist(
+  data$price,
+  breaks = 80,
+  col = "gray",
+  main = "Price Distribution (≤ €1,000)",
+  xlab = "Price per night (€)",
+  border = "white"
+)
+
+hist(
+  data$ln_price,
+  breaks = 80,
+  col = "gray",
+  main = "Log-Price Distribution",
+  xlab = "ln(Price)",
+  border = "white"
+)
+
+png(
+  filename = here::here("outputs", "figures", "price_vs_lnprice_hist.png"),
+  width = 1600, height = 800, res = 200
+)
+
+op <- par(mfrow = c(1,2), mar = c(4,4,3,1))
+
+hist(
+  data$price,
+  breaks = 80,
+  col = "gray",
+  main = "Price Distribution (≤ €1,000)",
+  xlab = "Price per night (€)",
+  border = "white"
+)
+
+hist(
+  data$ln_price,
+  breaks = 80,
+  col = "gray",
+  main = "Log-Price Distribution",
+  xlab = "ln(Price)",
+  border = "white"
+)
+
+par(op)
+dev.off()
+
+
+```
+
+
+
+### Host Analysis
+This section calculates the share of Superhosts as well as the average and median host response and acceptance rates.
+
+```{r}
+superhost_share <- data %>%
+  summarise(share_superhost = mean(host_is_superhost == "t", na.rm = TRUE))
+superhost_share
+
+```
+
+```{r}
+host_rates <- data %>%
+  summarise(
+    mean_response_rate   = mean(host_response_rate, na.rm = TRUE),
+    median_response_rate = median(host_response_rate, na.rm = TRUE),
+    mean_accept_rate     = mean(host_acceptance_rate, na.rm = TRUE),
+    median_accept_rate   = median(host_acceptance_rate, na.rm = TRUE)
+  )
+host_rates
+
+```
+
+### Mapping Munich
+This block loads the cleaned dataset and neighborhood shapefile, standardizes the identifiers, and joins them with listing counts and median prices. Finally, it creates and saves a thematic map that visualizes the spatial distribution of listings and median nightly prices across Munich.
+
+```{r}
+# --- STEP 1: Load Data ---
+data <- readRDS(here::here("data","clean","munich_clean.rds"))
+geo  <- sf::st_read(here::here("data","raw","neighbourhoods.geojson"), quiet = TRUE)
+
+# Standardize the column name for the neighbourhood identifier
+if (!"neighbourhood" %in% names(geo)) {
+  nm <- intersect(c("neighbourhood","name","NAME"), names(geo))[1]
+  geo <- dplyr::rename(geo, neighbourhood = !!rlang::sym(nm))
+}
+
+geo_proj <- sf::st_transform(geo, 32632)  # Project to UTM 32N
+
+# --- STEP 2: Prepare Data for Plotting ---
+# A) Calculate the number of listings per neighbourhood
+neigh_counts <- data %>% dplyr::count(neighbourhood_cleansed, name = "n_listings")
+
+# B) Join listing counts with geospatial data
+map_df <- geo_proj %>%
+  dplyr::left_join(neigh_counts, by = c("neighbourhood" = "neighbourhood_cleansed")) %>%
+  tidyr::replace_na(list(n_listings = 0L))
+
+# C) Calculate average price per neighbourhood
+neigh_price <- data %>%
+  dplyr::group_by(neighbourhood_cleansed) %>%
+  dplyr::summarise(avg_price = median(price, na.rm = TRUE), .groups = "drop")
+
+# D) Join average price data to the map
+map_df2 <- map_df %>%
+  dplyr::left_join(neigh_price, by = c("neighbourhood" = "neighbourhood_cleansed"))
+
+# --- STEP 3: Prepare Labels for the Map ---
+pts2 <- sf::st_point_on_surface(map_df2)
+coords2 <- sf::st_coordinates(pts2)
+
+label_df2 <- cbind(sf::st_drop_geometry(map_df2), as.data.frame(coords2)) %>%
+  dplyr::mutate(
+    neigh_wrapped = stringr::str_wrap(neighbourhood, width = 18),
+    label = paste0(
+      neigh_wrapped,
+      "\nListings: ", scales::comma(n_listings),
+      "\nMedian: ", scales::label_currency(prefix = "€", big.mark = " ")(avg_price)
+    )
+  )
+
+# --- STEP 4: Create and Display the Plot ---
+p_map_both <- ggplot(map_df2) +
+  geom_sf(aes(fill = n_listings), color = "white", size = 0.25) +
+  scale_fill_viridis_c(option = "cividis", trans = "sqrt",
+                       labels = scales::label_comma(), name = "Listings") +
+  ggrepel::geom_label_repel(
+    data = label_df2,
+    aes(X, Y, label = label),
+    size = 2.1, label.size = 0.19,
+    label.padding = grid::unit(0.13, "lines"),
+    min.segment.length = 0, seed = 1, max.overlaps = Inf
+  ) +
+  coord_sf(expand = FALSE) +
+  theme_void() +
+  theme(legend.position = "bottom",
+        plot.title = element_text(face = "bold", size = 12))
+
+# Display map
+p_map_both
+
+# Save figure
+ggsave(here::here("outputs","figures","munich_map_listings_avgprice.png"),
+       p_map_both, width = 9, height = 7, dpi = 320)
+
+```
+
+
+### Overview of Property types
+
+```{r}
+by_group <- data %>%
+  group_by(property_group5) %>%
+  summarise(n=n(), median_price=median(price,na.rm=TRUE), IQR_price=IQR(price,na.rm=TRUE),
+            median_ln=median(ln_price,na.rm=TRUE), .groups="drop")
+flextable(by_group) %>% set_caption("Price by property group (median/IQR)")
+```
+
+### Top 10 neighborhoods by median price
+
+```{r}
+# 1) Compute top 10 neighborhoods by median price
+neigh_stats <- data %>%
+  group_by(neighbourhood_cleansed) %>%
+  summarise(
+    n = n(),
+    median_price = median(price, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(median_price)) %>%
+  head(10)
+
+# 2) Create flextable
+ft <- flextable(neigh_stats) %>%
+  set_caption("Top 10 neighbourhoods by median price")
+
+ft
+
+# 3) Save table as PNG imag
+
+save_as_image(
+  ft,
+  path = here::here("outputs", "figures", "top10_neighbourhoods.png")
+)
+
+```
+
+
+
+
+### Amenities Analysis
+
+This block calculates the median number of amenities for each property group, along with their median prices and listing counts. The results are displayed in a bar chart where property types are ordered by median amenities, and prices are added as labels to illustrate the relationship between amenities and nightly rates.
+
+```{r}
+amenities_by_type <- data %>%
+  group_by(property_group5) %>%
+  summarise(
+    median_amenities = median(n_amenities, na.rm = TRUE),
+    median_price = median(price, na.rm = TRUE),
+    n = n()
+  ) %>%
+  arrange(desc(median_amenities))
+
+amenities_by_type
+ggplot(amenities_by_type, aes(x = reorder(property_group5, median_amenities), y = median_amenities)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = paste0("€", round(median_price,0))),
+            hjust = -0.1, size = 3.5) +
+  coord_flip() +
+  labs(title = "Median Amenities (with Median Price) by Property Type",
+       x = "Property Type", y = "Median Amenities") +
+  ylim(0, max(amenities_by_type$median_amenities) * 1.2)
+
+```
+
+### Price vs. Host's Listing Count
+
+```{r}
+
+data$host_bins <- cut(data$host_total_listings_count,
+                      breaks = c(0, 1, 5, 20, Inf),
+                      labels = c("1", "2–5", "6–20", ">20"))
+
+ggplot(data, aes(x = host_bins, y = price)) +
+  geom_boxplot(outlier.alpha = 0.1) +
+  labs(
+    title = "Price by Host Professionalization",
+    x = "Number of Listings Managed by Host",
+    y = "Price per night (€)"
+  )
+```
+
+
+### Distribution of property type
+
+
+```{r}
+
+# 1) Calculate distribution
+prop_dist <- data %>%
+  count(property_group5, name = "n") %>%
+  mutate(share = paste0(round(n / sum(n) * 100, 1), "%"))
+
+
+# 2) Create flextable
+ft <- flextable(prop_dist) %>%
+  set_caption("Distribution of Property Types") %>%
+  autofit()
+
+ft
+
+# 3) Save table as PNG
+if (!dir.exists(here::here("outputs", "figures"))) {
+  dir.create(here::here("outputs", "figures"), recursive = TRUE)
+}
+
+save_as_image(
+  ft,
+  path = here::here("outputs", "figures", "prop_dist.png")
+)
+
+
+
+```
+### average rating + number of reviews + share of listings with no review and share of instant bookable 
+
+```{r}
+reviews_avg <- data %>%
+  summarise(avg_reviews = mean(number_of_reviews, na.rm = TRUE))
+reviews_avg
+
+```
+
+```{r}
+rating_avg <- data %>%
+  summarise(avg_rating = mean(review_scores_rating, na.rm = TRUE))
+rating_avg
+
+```
+
+```{r}
+
+# Save histogram of review scores
+png(
+  filename = here::here("outputs", "figures", "review_scores_hist.png"),
+  width = 1200, height = 800, res = 200
+)
+
+hist(
+  data$review_scores_rating,
+  breaks = 20,
+  xlab = "Rating (1–5)",
+  ylab = "Frequency",
+  col = "gray",
+  border = "white",
+  main = ""
+)
+
+dev.off()
+
+hist(
+  data$review_scores_rating,
+  breaks = 20,
+  xlab = "Rating (1–5)",
+  ylab = "Frequency",
+  col = "gray",
+  border = "white",
+  main = ""
+)
+
+```
+
+
+
+
+```{r}
+no_reviews_share <- data %>%
+  summarise(share_no_reviews = mean(no_reviews == 1, na.rm = TRUE))
+no_reviews_share
+
+```
+
+```{r}
+instant_share <- data %>%
+  summarise(share_instant = mean(instant_bookable == "t", na.rm = TRUE))
+instant_share
+
+```
+
+
+## Overview of amount of host listings
+
+```{r}
+# Host Listing Distribution (categorized)
+host_bins <- cut(data$host_total_listings_count,
+                 breaks = c(0,1,5,20,Inf),
+                 labels = c("1","2–5","6–20",">20"),
+                 right = TRUE)
+
+# Absolute counts
+tbl_counts <- table(host_bins)
+
+# Relative percentages
+tbl_percent <- prop.table(tbl_counts) * 100
+
+# Combine into a data frame
+host_dist <- data.frame(
+  Category   = names(tbl_counts),
+  Count      = as.vector(tbl_counts),
+  Percentage = round(as.vector(tbl_percent), 2)
+)
+
+# Create flextable
+ft_host <- flextable(host_dist) %>%
+  set_caption("") %>%
+  autofit()
+
+ft_host
+
+# Save flextable as PNG
+save_as_image(
+  ft_host,
+  path = here::here("outputs","figures","host_listing_distribution.png")
+)
+
+
+```
+
+
+```{r}
+summary(data$host_response_rate)
+table(data$host_response_time)
+
+```
+
+
+
+
+

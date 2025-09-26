@@ -1,0 +1,167 @@
+---
+title: "04 – Linear Regression"
+author: "Mats Heger"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    df_print: paged
+    self_contained: true
+knit: >
+  (function(inputFile, encoding) {
+    rmarkdown::render(
+      inputFile,
+      encoding = encoding,
+      output_dir = "outputs/reports"
+    )
+  })
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+source(here::here("scripts","00_setup.R"))
+```
+
+## Linear Regression 
+
+This script estimates and evaluates linear regression models to identify the determinants of Airbnb listing prices in Munich.
+
+```{r}
+data <- readRDS(here::here("data","clean","munich_clean.rds"))
+```
+
+
+```{r}
+library(car)
+library(lmtest)
+library(sandwich) 
+library(webshot2)
+library(flextable)
+```
+
+
+### Regression Model
+
+The base OLS regression is estimated with all predictors, followed by a stepwise model selection using AIC.
+
+
+```{r}
+f_base <- ln_price ~ host_since + host_response_time + host_response_rate + host_acceptance_rate +
+host_is_superhost + host_total_listings_count + host_has_profile_pic + host_identity_verified +
+ neighbourhood_cleansed +
+accommodates + bathrooms +
+minimum_nights + availability_90 + number_of_reviews + review_scores_rating +
+instant_bookable + property_group5 + no_reviews + host_info_missing + n_amenities
+
+# Estimate base OLS on full data (inference focus)
+model_base <- lm(f_base, data = data)
+
+# Stepwise AIC
+model_step <- stepAIC(model_base, direction = "both", trace = FALSE)
+```
+
+The formulas of the final stepwise model and the full base model are displayed for comparison. 
+
+```{r}
+formula(model_step)
+formula(model_base)
+```
+
+
+### Model Analysis
+
+Model fit statistics (N, R², adjusted R², AIC) are extracted and presented in a formatted table.
+
+```{r}
+# Fit statistics for the final model
+
+fit_tbl <- broom::glance(model_step) |>
+ transmute(
+ N = nobs,
+ R2= r.squared,
+ Adj_R2= adj.r.squared,
+ AIC = AIC
+ )
+
+ft_fit <- flextable(fit_tbl) |>
+set_caption("Model fit statistics (OLS on ln(price))") |>
+autofit()
+
+save_as_image(ft_fit, path = here::here("outputs","tables","ols_fit_stats.png"))
+ft_fit
+```
+
+
+Standard diagnostic plots are produced for the stepwise model to check assumptions and residual behavior.
+
+```{r}
+# Diagnose-Plots für das stepwise-Modell erstellen
+par(mfrow = c(2, 2)) # Zeigt alle 4 Plots in einem Gitter an
+plot(model_step)
+```
+Variance Inflation Factors (VIF) are calculated to assess potential multicollinearity among predictors.
+
+```{r}
+vif_values <- vif(model_step)
+print(vif_values)
+```
+
+A Breusch–Pagan test is conducted and saved as a png
+
+```{r}
+# --- Breusch–Pagan-Test ---
+
+
+bp <- bptest(model_step)   
+
+# Tabelle daraus bauen
+bp_tbl <- data.frame(
+  Statistic = round(bp$statistic, 3),
+  df        = round(bp$parameter, 3),
+  p_value   = round(bp$p.value, 35)
+)
+
+ft_bp <- flextable::flextable(bp_tbl) |>
+  flextable::set_caption("Breusch–Pagan test for heteroskedasticity") |>
+  flextable::autofit()
+
+flextable::save_as_image(ft_bp, here::here("outputs","tables","ols_bp_test.png"))
+ft_bp
+
+
+
+```
+
+### Analysis of coeffficients with HC3
+
+Regression coefficients are re-estimated with heteroskedasticity-robust (HC3) standard errors and displayed in a summary table.
+
+```{r}
+# Robust (HC3) SEs + Tabelle
+robust_se <- vcovHC(model_step, type = "HC3")
+ct_robust <- coeftest(model_step, vcov. = robust_se)
+coef_robust <- broom::tidy(ct_robust) |>
+ dplyr::rename(estimate = estimate, std.error = std.error, statistic = statistic, p.value = p.value) |>
+ dplyr::mutate(
+ Estimate = round(estimate,3), Std_Error = round(std.error,3),
+ t_value = round(statistic,2), p_value = round(p.value,3),
+ signif = dplyr::case_when(
+ p.value < 0.001 ~ "***", p.value < 0.01 ~ "**",
+p.value < 0.05 ~ "*", p.value < 0.1 ~ ".", TRUE ~ ""
+ ),
+ Term = names(coef(model_step))
+ ) |>
+ dplyr::select(Term, Estimate, Std_Error, t_value, p_value, signif)
+
+ft_coef_robust <- flextable::flextable(coef_robust) |>
+flextable::set_caption("") |>
+flextable::autofit()
+
+flextable::save_as_image(ft_coef_robust, path = here::here("outputs","tables","ols_coefficients_HC3.png"))
+ft_coef_robust
+
+```
+

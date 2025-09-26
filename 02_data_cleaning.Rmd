@@ -1,0 +1,317 @@
+---
+title: "02 – Data Cleaning"
+author: "Mats Heger"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    df_print: paged
+    self_contained: true
+knit: >
+  (function(inputFile, encoding) {
+    rmarkdown::render(
+      inputFile,
+      encoding = encoding,
+      output_dir = "outputs/reports"
+    )
+  })
+---
+
+
+```{r}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+source(here::here("scripts","00_setup.R"))
+```
+## Data Cleaning
+
+This script handles the data cleaning and preprocessing workflow. It transforms the raw dataset into a clean, model-ready format by selecting relevant variables, correcting data types, engineering new features, handling missing values, and saving the final output.
+
+```{r}
+raw <- fread(here("data","raw","munich_insideairbnb_2025.csv"), na.strings = c("", "NA", "N/A"))
+```
+
+### 1. Initial Data Preparation and Structuring
+This first section covers the foundational steps of loading the data, selecting the relevant columns for the analysis, and ensuring every variable has the correct, workable data type (e.g., numeric, date, factor).
+
+To focus the analysis, the dataset is reduced to a subset of variables that are relevant for the hedonic pricing model.
+
+```{r}
+# Define variables to keep
+vars_keep <- c(
+  "host_since",
+  "host_response_time", "host_response_rate", "host_acceptance_rate", "host_is_superhost",
+  "host_total_listings_count",
+  "host_has_profile_pic", "host_identity_verified",
+  "neighbourhood_cleansed", "property_type", "accommodates", "bathrooms", "amenities",
+  "price",
+  "minimum_nights", "availability_90",
+  "number_of_reviews", "review_scores_rating", "instant_bookable"
+)
+raw <- raw[, ..vars_keep]
+
+```
+
+A first summary of the selected variables is generated to get an overview of their distributions and the extent of missing values.
+
+```{r}
+summary(raw)
+```
+### 2. Feature Engineering
+
+In this section, new, more informative variables are created from the existing data to improve the model's performance. This includes consolidating categories, creating numeric proxies from text, and generating the final target variable.
+
+This block ensures data integrity by systematically converting each column to its correct data type, such as numeric, date, or factor.
+
+```{r}
+# Dates
+raw$host_since <- as.Date(raw$host_since)
+
+# Host rates (strip % and convert to numeric 0–1)
+raw$host_response_rate   <- as.numeric(gsub("%","", raw$host_response_rate)) / 100
+raw$host_acceptance_rate <- as.numeric(gsub("%","", raw$host_acceptance_rate)) / 100
+
+# Numerics
+raw$price                      <- as.numeric(gsub("[^0-9.]", "", raw$price))
+raw$host_total_listings_count  <- as.numeric(raw$host_total_listings_count)
+raw$accommodates               <- as.numeric(raw$accommodates)
+raw$bathrooms                  <- as.numeric(raw$bathrooms)
+raw$minimum_nights             <- as.numeric(raw$minimum_nights)
+raw$availability_90            <- as.numeric(raw$availability_90)
+raw$number_of_reviews          <- as.numeric(raw$number_of_reviews)
+raw$review_scores_rating       <- as.numeric(raw$review_scores_rating)
+
+# Factors (categorical)
+raw$host_response_time     <- factor(raw$host_response_time)
+raw$host_is_superhost      <- factor(raw$host_is_superhost)
+raw$host_has_profile_pic   <- factor(raw$host_has_profile_pic)
+raw$host_identity_verified <- factor(raw$host_identity_verified)
+raw$instant_bookable       <- factor(raw$instant_bookable)
+raw$property_type          <- factor(raw$property_type)
+raw$neighbourhood_cleansed <- factor(raw$neighbourhood_cleansed)
+
+# Character (keep as-is for now)
+raw$amenities <- as.character(raw$amenities)
+
+```
+
+
+An exploratory check is performed to list the unique categories within the neighbourhood and property_type variables before further processing
+
+```{r}
+levels(raw$neighbourhood_cleansed)
+levels(raw$property_type)
+
+```
+
+
+The numerous property_type categories are consolidated into five broader groups to reduce dimensionality and improve model stability
+
+```{r}
+# Explicit mapping to 5 property groups
+raw$property_type <- trimws(raw$property_type)
+
+raw$property_group5 <- dplyr::case_when(
+  raw$property_type %in% c(
+    "Entire bungalow","Entire cabin","Entire chalet","Entire condo",
+    "Entire guest suite","Entire guesthouse","Entire home","Entire home/apt",
+    "Entire loft","Entire place","Entire rental unit","Entire serviced apartment",
+    "Entire townhouse","Entire vacation home","Entire villa"
+  ) ~ "Entire home/apartment",
+
+  raw$property_type %in% c(
+    "Private room","Private room in bed and breakfast","Private room in bungalow",
+    "Private room in camper/rv","Private room in casa particular","Private room in condo",
+    "Private room in farm stay","Private room in guest suite","Private room in guesthouse",
+    "Private room in home","Private room in hostel","Private room in loft",
+    "Private room in rental unit","Private room in serviced apartment",
+    "Private room in tent","Private room in townhouse","Private room in vacation home",
+    "Private room in villa"
+  ) ~ "Private room",
+
+  raw$property_type %in% c(
+    "Room in aparthotel","Room in bed and breakfast","Room in boutique hotel",
+    "Room in hotel","Room in serviced apartment","Pension"
+  ) ~ "Hotel-like",
+
+  raw$property_type %in% c(
+    "Shared room in bed and breakfast","Shared room in condo","Shared room in home",
+    "Shared room in loft","Shared room in rental unit"
+  ) ~ "Shared space",
+
+  TRUE ~ "Special/Alternative"
+)
+
+raw$property_group5 <- factor(
+  raw$property_group5,
+  levels = c("Entire home/apartment","Private room","Hotel-like","Shared space","Special/Alternative")
+)
+
+# Control
+table(raw$property_group5, useNA = "ifany")
+
+# Drop original detailed type
+raw$property_type <- NULL
+
+
+```
+
+The unstructured amenities text field is processed to create a new numeric feature, n_amenities, which serves as a quantitative proxy for listing quality.
+
+```{r}
+# Flatten amenities across listings
+all_amenities <- unlist(strsplit(raw$amenities, ","))
+all_amenities <- trimws(all_amenities)
+
+# Unique count + top 20
+length(unique(all_amenities))
+sort(table(all_amenities), decreasing = TRUE)[1:20]
+
+# Per-listing amenities list & count
+all_amenities <- strsplit(raw$amenities, ",")
+all_amenities <- lapply(all_amenities, trimws)
+
+raw$n_amenities <- sapply(all_amenities, length)
+raw$n_amenities <- as.numeric(raw$n_amenities)
+
+# Drop original column
+raw$amenities <- NULL
+
+
+```
+### Data Cleansing: Outlier and Missing Value Treatment
+This section addresses data quality issues to ensure the dataset is robust. It involves removing extreme price outliers and systematically handling all missing values (NAs) through a combination of imputation and rule-based strategies.
+
+
+Listings with a missing price are removed, as price is the target variable and cannot be imputed without introducing significant bias.
+
+```{r}
+
+n_before <- nrow(raw)
+raw <- raw[!is.na(price)]
+n_after <- nrow(raw)
+cat("deleted:", n_before - n_after, "Zeilen\n")
+
+```
+To mitigate the influence of extreme values, price outliers above the 99th percentile (€1,000) are removed. Subsequently, the cleaned price is log-transformed to create the final target variable.
+
+```{r}
+# Quantiles
+quantile(raw$price, probs = c(0.5, 0.75, 0.9, 0.95, 0.99, 1), na.rm = TRUE)
+
+# Cut-off at 1000€ (~99th percentile)
+n_before <- nrow(raw)
+raw <- raw[price <= 1000]
+n_after <- nrow(raw)
+
+removed <- n_before - n_after
+cat("removed:", removed, "Listings (", round(100 * removed / n_before, 2), "% )\n")
+
+# Distribution plot
+hist(raw$price, breaks = 50, col = "gray",
+     main = "Price Distribution (<=1000€)",
+     xlab = "Price per night")
+
+# Log price for regression
+raw$ln_price <- log(raw$price)
+
+
+```
+This block handles initial missing values through median imputation for key numeric fields and creates new binary flag variables to capture the absence of reviews or host information.
+
+```{r}
+# 1) Bathrooms/Bedrooms/Beds: median imputation
+for (cc in c("bathrooms","bedrooms","beds")) {
+  med <- median(raw[[cc]], na.rm = TRUE)
+  raw[[cc]][is.na(raw[[cc]])] <- med
+}
+
+# Dummy: no reviews
+raw$no_reviews <- ifelse(is.na(raw$review_scores_rating), 1, 0)
+
+# 3) Host info: missing composite flag
+raw$host_info_missing <- is.na(raw$host_since) |
+                         is.na(raw$host_response_time) |
+                         is.na(raw$host_total_listings_count)
+
+
+
+```
+A systematic, rule-based imputation is applied to all remaining host- and review-related variables to ensure a complete dataset for modeling.
+
+```{r}
+## 1) host_since: set NAs to fixed date 25.06.2025
+fix_date <- as.Date("2025-06-25")
+raw$host_since[is.na(raw$host_since)] <- fix_date
+
+## 2) host_response_time: set NAs to "within a day"
+if (!"within a day" %in% levels(raw$host_response_time)) {
+  levels(raw$host_response_time) <- c(levels(raw$host_response_time), "within a day")
+}
+raw$host_response_time[is.na(raw$host_response_time)] <- "within a day"
+raw$host_response_time <- droplevels(raw$host_response_time)
+
+## 3) host_is_superhost & host_identity_verified: NAs -> "f"
+raw$host_is_superhost[is.na(raw$host_is_superhost)]             <- "f"
+raw$host_identity_verified[is.na(raw$host_identity_verified)]   <- "f"
+raw$host_is_superhost       <- droplevels(raw$host_is_superhost)
+raw$host_identity_verified  <- droplevels(raw$host_identity_verified)
+
+## 4) host_total_listings_count: NAs -> 1
+raw$host_total_listings_count[is.na(raw$host_total_listings_count)] <- 1
+
+## 5) host_has_profile_pic: NAs -> "f"
+raw$host_has_profile_pic[is.na(raw$host_has_profile_pic)] <- "f"
+raw$host_has_profile_pic <- droplevels(raw$host_has_profile_pic)
+
+## 7) review_scores_rating:
+##    - no_reviews flag already set above
+##    - fill NAs with median
+med_rating <- median(raw$review_scores_rating, na.rm = TRUE)
+raw$review_scores_rating[is.na(raw$review_scores_rating)] <- med_rating
+
+## 8) host_response_rate & host_acceptance_rate: fill with medians
+med_response <- median(raw$host_response_rate, na.rm = TRUE)
+med_accept   <- median(raw$host_acceptance_rate, na.rm = TRUE)
+raw$host_response_rate[is.na(raw$host_response_rate)]     <- med_response
+raw$host_acceptance_rate[is.na(raw$host_acceptance_rate)] <- med_accept
+
+## Quick NA check on relevant fields
+colSums(is.na(raw)[, intersect(
+  c("host_since","host_response_time","host_is_superhost",
+    "host_identity_verified","host_total_listings_count","host_has_profile_pic"),
+  names(raw)
+)])
+
+
+```
+
+A final check is performed to confirm that all missing values in the dataset have been successfully handled.
+
+```{r}
+# Quick NA overview
+colSums(is.na(raw))
+```
+
+
+
+
+
+### Finalization and Export
+In the final step, a concluding check is performed on the fully cleaned dataset. The processed data is then saved and exported, making it ready for the subsequent descriptive and predictive analysis chapters.
+
+
+```{r}
+data.table::fwrite(raw, here("data","clean","munich_clean.csv"))
+saveRDS(raw, here("data","clean","munich_clean.rds"))
+```
+
+
+
+A final summary of the cleaned dataset is generated to provide an overview of the data's state after all preprocessing steps.
+
+```{r}
+summary(raw)
+```
+

@@ -1,0 +1,427 @@
+---
+title: "05 – Machine Learning"
+author: "Mats Heger"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    df_print: paged
+    self_contained: true
+knit: >
+  (function(inputFile, encoding) {
+    rmarkdown::render(
+      inputFile,
+      encoding = encoding,
+      output_dir = "outputs/reports"
+    )
+  })
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+source(here::here("scripts","00_setup.R"))
+```
+
+```{r}
+library(flextable)
+library(webshot2)
+library(C50)
+library(caret)
+library(kknn)
+library(randomForest)
+```
+
+## Machine Learning 
+
+This script applies machine learning methods to predict whether an Airbnb listing in Munich belongs to the high-price segment.
+
+```{r}
+# Daten laden und high_price Variable erstellen
+data <- readRDS(here::here("data","clean","munich_clean.rds"))
+Sys.setlocale("LC_ALL", "German_Germany.utf8")
+
+```
+
+
+### Creation of binary variable
+
+A binary target variable high_price is created, indicating whether a listing’s log-price is above or below the sample median.
+
+```{r}
+median_ln <- median(data$ln_price, na.rm = TRUE)
+data$high_price <- data$ln_price > median_ln
+
+X <- model.matrix(~ . - high_price - ln_price - price - 1, data = data)
+data_mm <- as.data.frame(X)
+data_mm$high_price <- factor(data$high_price, levels = c(FALSE, TRUE))
+```
+
+### Spliting Data
+
+The dataset is randomly split into training (60%), validation (20%), and test (20%) subsets, and all features are min–max normalized based on the training set to ensure consistent scaling across splits.
+
+```{r}
+set.seed(42)
+n <- nrow(data_mm)
+idx_all <- sample(seq_len(n))
+
+n_train <- floor(0.60 * n)
+n_valid <- floor(0.20 * n)
+
+train_idx <- idx_all[1:n_train]
+valid_idx <- idx_all[(n_train + 1):(n_train + n_valid)]
+test_idx  <- idx_all[(n_train + n_valid + 1):n]
+
+train <- data_mm[train_idx, ]
+valid <- data_mm[valid_idx, ]
+test  <- data_mm[test_idx, ]
+
+
+feat_cols <- setdiff(names(train), "high_price")
+
+col_min <- sapply(train[feat_cols], function(x) min(x, na.rm = TRUE))
+col_max <- sapply(train[feat_cols], function(x) max(x, na.rm = TRUE))
+range_  <- col_max - col_min
+
+safe_minmax <- function(x, mn, rg) {
+  out <- (x - mn) / rg
+  out[is.infinite(out) | is.nan(out)] <- 0  # konstante Spalten -> 0
+  out
+}
+
+
+train[feat_cols] <- Map(safe_minmax, train[feat_cols], col_min, range_)
+
+
+valid[feat_cols] <- Map(safe_minmax, valid[feat_cols], col_min, range_)
+
+
+test[feat_cols]  <- Map(safe_minmax,  test[feat_cols],  col_min, range_)
+
+```
+
+
+
+
+
+### linear regression
+
+```{r}
+# --- 1) GLM ---
+model_logistic <- glm(high_price ~ ., data = train, family = binomial)
+
+```
+
+```{r}
+library(MASS)
+
+# Full logistic regression
+model_logistic <- glm(high_price ~ ., data = train, family = binomial)
+
+# Stepwise selection
+model_logistic_step <- stepAIC(model_logistic, direction = "both", trace = FALSE)
+
+summary(model_logistic_step)
+prob_glm_test  <- as.numeric(predict(model_logistic_step, newdata = test, type = "response"))
+pred_glm_class <- factor(ifelse(prob_glm_test > 0.50, "TRUE","FALSE"), levels = c("FALSE","TRUE"))
+cm_glm <- caret::confusionMatrix(pred_glm_class, test$high_price, positive = "TRUE")
+
+```
+
+
+
+```{r}
+# HC3 robuste Standardfehler für GLM
+robust_se_glm <- vcovHC(model_logistic_step, type = "HC3")
+ct_robust_glm <- coeftest(model_logistic_step, vcov. = robust_se_glm)
+
+# Aufbereiten wie bei OLS
+coef_robust_glm <- broom::tidy(ct_robust_glm) |>
+  dplyr::mutate(
+    Estimate = round(estimate, 3),
+    Std_Error = round(std.error, 3),
+    z_value = round(statistic, 2),
+    p_value = round(p.value, 3),
+    signif = dplyr::case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      p.value < 0.1   ~ ".",
+      TRUE ~ ""
+    ),
+    OddsRatio = round(exp(estimate), 3),  # wichtig für Interpretierbarkeit!
+    Term = term
+  ) |>
+  dplyr::select(Term, Estimate, Std_Error, z_value, p_value, signif, OddsRatio)
+
+# Flextable
+ft_glm_robust <- flextable::flextable(coef_robust_glm) |>
+  flextable::set_caption("Logistic regression coefficients with robust (HC3) SEs") |>
+  flextable::autofit()
+
+# Optional speichern
+flextable::save_as_image(ft_glm_robust,
+  path = here::here("outputs","tables","glm_coefficients_HC3.png")
+)
+
+ft_glm_robust
+
+
+```
+
+
+
+
+
+
+### Decision tree
+
+C5.0 decision tree model is trained on the training data, used to predict probabilities on the test set, converted into class labels, and evaluated with a confusion matri
+```{r}
+# --- 2) C5.0 Tree ---
+m1_tree <- C5.0(high_price ~ ., data = train)
+prob_tree_test  <- predict(m1_tree, newdata = test, type = "prob")[, "TRUE"]
+pred_tree_class <- factor(ifelse(prob_tree_test > 0.50, "TRUE","FALSE"), levels = c("FALSE","TRUE"))
+cm_tree <- caret::confusionMatrix(pred_tree_class, test$high_price, positive = "TRUE")
+summary(m1_tree)
+plot(m1_tree)
+
+
+```
+
+
+### KNN Model 
+
+Here, a k-Nearest Neighbors model with the value 𝑘= 65, determined through cross-validation, is applied to the test data, and the predictive performance is evaluated using a confusion matrix, which is also presented as a table.
+
+```{r}
+# Beispiel: k für kNN mittels 10-facher Kreuzvalidierung finden
+#library(caret)
+#ctrl <- trainControl(method = "cv", number = 10)
+#knn_tuned <- train(high_price ~ ., data = train, method = "kknn",
+ #                   trControl = ctrl,
+  #                  tuneGrid = data.frame(kmax = seq(5, 65, by = 10), distance = 1, kernel = "rectangular"))
+# print(knn_tuned$bestTune) # Gibt das beste k (hier kmax) aus
+```
+
+
+```{r}
+# --- 3) kNN (kknn) ---
+fit_knn_test  <- kknn(high_price ~ ., train = train, test = test, k = 65, kernel = "rectangular")
+prob_knn_test <- fit_knn_test$prob[, "TRUE"]
+pred_knn_class <- factor(ifelse(prob_knn_test > 0.50, "TRUE","FALSE"), levels = c("FALSE","TRUE"))
+cm_knn <- caret::confusionMatrix(pred_knn_class, test$high_price, positive = "TRUE")
+```
+
+```{r}
+library(flextable)
+library(dplyr)
+library(tidyr)
+
+# Confusion Matrix in Dataframe
+cm_knn_tab <- as.data.frame(cm_knn$table)
+
+# In breite Form
+cm_knn_wide <- cm_knn_tab %>%
+  tidyr::pivot_wider(names_from = Prediction, values_from = Freq)
+
+# Flextable
+ft_knn <- flextable(cm_knn_wide) %>%
+  set_header_labels(
+    Reference = "Actual",
+    `FALSE` = "Predicted: FALSE",
+    `TRUE`  = "Predicted: TRUE"
+  ) %>%
+  add_header_row(values = c("", "Prediction"), colwidths = c(1,2)) %>%
+  theme_booktabs() %>%
+  autofit() %>%
+  set_caption("Confusion Matrix for kNN predictions (k = 65)")
+
+ft_knn
+
+# Optional exportieren
+flextable::save_as_image(ft_knn, path = here::here("outputs","tables","cm_knn.png"))
+
+```
+
+
+
+
+### Random Forest
+
+Here, a Random Forest classifier is trained on a one-hot encoded model matrix, test features are aligned to the training columns, class probabilities are predicted and thresholded at 0.5
+
+```{r}
+x_train_rf <- model.matrix(high_price ~ . - 1, data = train)
+y_train    <- train$high_price
+m1_rf <- randomForest(x = x_train_rf, y = y_train,
+                      ntree = 200, mtry = floor(sqrt(ncol(x_train_rf))),
+                      importance = TRUE)
+
+x_test_rf  <- model.matrix(high_price ~ . - 1, data = test)
+missing_cols <- setdiff(colnames(x_train_rf), colnames(x_test_rf))
+if (length(missing_cols) > 0) {
+  x_test_rf <- cbind(x_test_rf,
+                     matrix(0, nrow(x_test_rf), length(missing_cols),
+                            dimnames = list(NULL, missing_cols)))
+}
+x_test_rf <- x_test_rf[, colnames(x_train_rf), drop = FALSE]
+
+prob_rf_test  <- predict(m1_rf, newdata = x_test_rf, type = "prob")[, "TRUE"]
+pred_rf_class <- factor(ifelse(prob_rf_test > 0.50, "TRUE","FALSE"), levels = c("FALSE","TRUE"))
+cm_rf <- caret::confusionMatrix(pred_rf_class, test$high_price, positive = "TRUE")
+
+importance(m1_rf)
+
+# Optional as Plot
+varImpPlot(m1_rf, 
+           sort = TRUE, 
+           n.var = 20,         # z.B. Top 20 Variablen
+           main = "Variable Importance (Random Forest)")
+
+png("outputs/figures/rf_var_importance.png", width = 4000, height = 1200, res = 300)
+varImpPlot(m1_rf, n.var = 15, main = "")
+dev.off()
+
+```
+
+### Meta Model
+
+The predicted probabilities from all base models (GLM, C5.0 tree, kNN, and Random Forest) are combined into new training and test sets (meta-train and meta-test), which serve as input for the stacked meta-model.
+
+```{r}
+prob_glm_valid  <- as.numeric(predict(model_logistic_step, newdata = valid, type = "response"))
+prob_tree_valid <- predict(m1_tree, newdata = valid, type = "prob")[, "TRUE"]
+prob_knn_valid  <- kknn(high_price ~ ., train = train, test = valid, k = 65, kernel = "rectangular")$prob[, "TRUE"]
+
+x_valid_rf <- model.matrix(high_price ~ . - 1, data = valid)
+
+miss_cols_v <- setdiff(colnames(x_train_rf), colnames(x_valid_rf))
+if (length(miss_cols_v) > 0) {
+  x_valid_rf <- cbind(x_valid_rf,
+                      matrix(0, nrow(x_valid_rf), length(miss_cols_v),
+                             dimnames = list(NULL, miss_cols_v)))
+}
+x_valid_rf <- x_valid_rf[, colnames(x_train_rf), drop = FALSE]
+prob_rf_valid <- predict(m1_rf, newdata = x_valid_rf, type = "prob")[, "TRUE"]
+
+# --- Meta-Train (valid) & Meta-Test (test) ---
+meta_train <- data.frame(glm = prob_glm_valid, tree = prob_tree_valid,
+                         rf  = prob_rf_valid,  knn  = prob_knn_valid,
+                         high_price = valid$high_price)
+meta_test  <- data.frame(glm = prob_glm_test,  tree = prob_tree_test,
+                         rf  = prob_rf_test,   knn  = prob_knn_test,
+                         high_price = test$high_price)
+
+meta_train$high_price <- factor(meta_train$high_price, levels = c(FALSE, TRUE))
+meta_test$high_price  <- factor(meta_test$high_price,  levels = c(FALSE, TRUE))
+```
+
+Here a Random Forest is trained on the meta-features, used to predict the test set classes based on probability thresholds, its performance is evaluated with a confusion matrix, and the importance of the meta-features is visualized.
+
+```{r}
+
+set.seed(14)
+rf_meta <- randomForest(
+  high_price ~ glm + tree + rf + knn,
+  data      = meta_train,
+  ntree     = 200,
+  mtry      = 1,
+  importance= TRUE,
+  classwt   = c("FALSE"=1,"TRUE"=1)  # optional
+)
+
+# Create the prediction probabilities
+prob_stack_rf_test <- predict(rf_meta, newdata = meta_test, type = "prob")[,"TRUE"]
+
+# Use the probabilities to create class predictions
+pred_stack_rf <- factor(ifelse(prob_stack_rf_test > 0.5, "TRUE","FALSE"),
+                        levels = c("FALSE","TRUE"))
+
+# Calculate and print the confusion matrix
+cm_stack_rf <- caret::confusionMatrix(pred_stack_rf, meta_test$high_price, positive = "TRUE")
+cm_stack_rf
+
+# Display feature importance
+importance(rf_meta)
+varImpPlot(rf_meta, main = "Meta-Feature Importance (RF)")
+
+```
+
+
+### Summary
+
+In this part of the code, all model results are summarized in a comparison table, and the confusion matrices for all five models are generated
+
+```{r}
+
+library(flextable)
+library(webshot2)
+
+grab <- function(cm) c(Accuracy = unname(cm$overall["Accuracy"]),
+                       Kappa    = unname(cm$overall["Kappa"]),
+                       Sens     = unname(cm$byClass["Sensitivity"]),
+                       Spec     = unname(cm$byClass["Specificity"]),
+                       BalAcc   = mean(c(unname(cm$byClass["Sensitivity"]),
+                                         unname(cm$byClass["Specificity"]))))
+
+results <- rbind(
+  GLM   = grab(cm_glm),
+  C50   = grab(cm_tree),
+  kNN   = grab(cm_knn),
+  RF    = grab(cm_rf),
+  STACK = grab(cm_stack_rf)
+)
+
+results_df <- as.data.frame(round(results, 3))
+results_df$Model <- rownames(results_df)
+
+ft <- flextable(results_df,
+                col_keys = c("Model","Accuracy","Kappa","Sens","Spec","BalAcc")) %>%
+  set_header_labels(Model="Model",
+                    Accuracy="Accuracy",
+                    Kappa="Kappa",
+                    Sens="Sensitivity",
+                    Spec="Specificity",
+                    BalAcc="Balanced Accuracy") %>%
+  theme_vanilla() %>%
+  autofit() %>%
+  add_header_row(values = "Model Comparison (Test-Set / Meta-Holdout)",
+                 colwidths = 6)
+
+# Ausgabe im HTML-Report
+ft
+
+# --- Export als PNG ---
+save_as_image(ft, path = here::here("outputs","figures","modellvergleich_flextable.png"))
+
+
+```
+
+
+```{r}
+
+print_cm <- function(title, cm) {
+  cat("\n", "==== ", title, " ====\n", sep = "")
+  print(cm$table)
+  cat("\nStatistics:\n")
+  print(cm$overall[c("Accuracy","Kappa")])
+  print(cm$byClass[c("Sensitivity","Specificity","Balanced Accuracy")])
+}
+
+
+
+cm_glm
+cm_tree
+cm_knn
+cm_rf
+cm_stack_rf
+
+
+```
+
+
+

@@ -1,0 +1,48 @@
+---
+title: "01 – Data Overview"
+author: "Mats Heger"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    df_print: paged
+    self_contained: true
+knit: >
+  (function(inputFile, encoding) {
+    rmarkdown::render(
+      inputFile,
+      encoding = encoding,
+      output_dir = "outputs/reports"
+    )
+  })
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+source(here::here("scripts","00_setup.R"))
+```
+
+## Introduction
+This R Markdown file marks the beginning of the empirical analysis. Its purpose is to load the raw, unprocessed dataset from InsideAirbnb and perform an initial, high-level inspection. This step is purely diagnostic and involves no data manipulation. The goal is to understand the structure, data types, and initial state of the variables before the systematic cleaning process begins in the next script.
+
+```{r}
+raw <- fread(here("data","raw","munich_insideairbnb_2025.csv"), na.strings = c("", "NA", "N/A"))
+```
+
+## Initial Data Inspection
+Following the import, a first diagnostic overview is generated using the summary() and str() functions. summary() provides descriptive statistics for each variable, offering a glimpse into distributions, potential outliers, and the extent of missing values (NAs). The str() command complements this by displaying the data's structure, which is crucial for verifying that all columns and their intended data types were imported correctly. Together, these commands provide the necessary foundation for the subsequent data cleaning decisions.
+
+```{r}
+summary(raw)
+```
+
+```{r}
+str(raw)
+```
+
+
+
+
